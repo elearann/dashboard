@@ -307,7 +307,11 @@
     #page-ventes .table-scroll th:last-child,
     #page-ventes .table-scroll td.row-actions,
     #page-concerts .table-scroll th:last-child,
-    #page-concerts .table-scroll td.row-actions{
+    #page-concerts .table-scroll td.row-actions,
+    #page-event .table-scroll th:last-child,
+    #page-event .table-scroll td.row-actions,
+    #page-cb .table-scroll th:last-child,
+    #page-cb .table-scroll td.row-actions{
       position: sticky;
       right: 0;
       background: var(--surface);
@@ -317,6 +321,10 @@
       min-width: 65px;
       justify-content: center;
     }
+    #page-event .table-scroll th:last-child,
+    #page-event .table-scroll td.row-actions,
+    #page-cb .table-scroll th:last-child,
+    #page-cb .table-scroll td.row-actions{ width:40px; min-width:40px; }
   }
 
   @media (max-width:720px){
@@ -353,20 +361,26 @@
     tbody tr::after{ content:""; display:table; clear:both; }
     .add-row{ background:transparent; border-top:none; padding:4px 2px 0; }
 
-    /* icône commentaire -> coin haut droit de la carte (event/cb) ; icône actions -> coin haut droit (ventes, concerts) */
-    #page-event tbody tr td.claim-icon,
-    #page-cb tbody tr td.claim-icon,
+    /* icône actions -> coin haut droit (event, cb, ventes, concerts) */
+    #page-event tbody tr td.row-actions,
+    #page-cb tbody tr td.row-actions,
     #page-ventes tbody tr td.row-actions,
     #page-concerts tbody tr td.row-actions{
       position:absolute; top:12px; right:10px; width:auto!important; padding:0;
     }
+    #page-event tbody tr td.row-actions,
+    #page-cb tbody tr td.row-actions,
     #page-ventes tbody tr td.row-actions,
     #page-concerts tbody tr td.row-actions{ display:flex; gap:2px; }
-    /* Ventes et Concerts ont EN PLUS le crayon commentaire : coin haut gauche pour ne pas chevaucher dupliquer/supprimer */
+    /* crayon commentaire : coin haut gauche pour ne pas chevaucher les actions */
+    #page-event tbody tr td.claim-icon,
+    #page-cb tbody tr td.claim-icon,
     #page-ventes tbody tr td.claim-icon,
     #page-concerts tbody tr td.claim-icon{
       position:absolute; top:12px; left:10px; width:auto!important; padding:0;
     }
+    #page-event tbody tr,
+    #page-cb tbody tr,
     #page-ventes tbody tr,
     #page-concerts tbody tr{ padding-left:38px; }
 
@@ -753,6 +767,17 @@ document.getElementById('btn-refresh').addEventListener('click', async () => {
   }
 });
 
+// Retour sur l'onglet de l'appli : relit le Sheet (modifs faites ailleurs). Seulement si le jeton est encore
+// valide (pas de fenêtre Google surgissante sans clic) et au plus une fois toutes les 30 s.
+let lastLoadAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if(document.visibilityState !== 'visible') return;
+  if(!accessToken || Date.now() >= tokenExpiresAt) return;
+  if(els.shell.style.display !== 'block' || loadPromise) return;
+  if(Date.now() - lastLoadAt < 30000) return;
+  loadAll();
+});
+
 async function ensureFreshToken(){
   if(!accessToken || Date.now() >= tokenExpiresAt){
     try{ await requestToken(''); }
@@ -780,7 +805,13 @@ function colLetter(n){ // 0-based index -> A1 letter
 }
 
 /* ===================== LOAD ===================== */
-async function loadAll(){
+// Un seul chargement à la fois : un appel pendant un chargement en cours attend celui-ci.
+let loadPromise = null;
+function loadAll(){
+  if(!loadPromise) loadPromise = loadAllInner().finally(() => { loadPromise = null; });
+  return loadPromise;
+}
+async function loadAllInner(){
   setStatus("Chargement...");
   try{
     if(Object.keys(SHEET_IDS).length === 0){
@@ -804,7 +835,9 @@ async function loadAll(){
     await loadBareme();
     await loadConcerts();
     setStatus("");
-    renderAll();
+    lastLoadAt = Date.now();
+    rerenderPending = false;
+    renderPreservingFocus(() => renderAll());
   }catch(e){
     setStatus("Erreur de chargement : " + e.message + " — vérifie que les onglets ACHAT_EVENT / ACHAT_CB / VENTES / GOM / EVENTS_CB existent bien.", true);
   }
@@ -858,6 +891,7 @@ async function saveCell(sheetKey, rowIndex, colIdx, value){
   // Mise à jour optimiste du cache local, pour que les re-render immédiats (KPI, pastille) soient justes.
   const row = DATA[sheetKey].find(r => r.rowIndex === rowIndex);
   if(row) row.cells[colIdx] = value;
+  scheduleRerender();
 
   const sheet = SHEETS[sheetKey];
   const range = `${sheet.name}!${colLetter(colIdx)}${rowIndex}`;
@@ -870,6 +904,59 @@ async function saveCell(sheetKey, rowIndex, colIdx, value){
     showSaved("✕ échec : " + e.message, true);
     return false;
   }
+}
+
+/* ---------- Recalcul automatique (totaux, en-têtes, KPI, Accueil) ---------- */
+// Après chaque saisie, tout est redessiné depuis le cache local (sans relire le Sheet). Le redessin attend
+// que le clic en cours soit terminé (sinon le bouton cliqué disparaîtrait avant de recevoir le clic) et
+// qu'une liste déroulante de tableau ouverte soit refermée ; la case où l'on se trouve garde le focus.
+let rerenderPending = false, pointerDown = false;
+document.addEventListener('pointerdown', () => { pointerDown = true; }, true);
+document.addEventListener('pointerup', () => {
+  pointerDown = false;
+  if(rerenderPending) setTimeout(runPendingRerender, 0);
+}, true);
+function scheduleRerender(){
+  if(rerenderPending) return;
+  rerenderPending = true;
+  setTimeout(runPendingRerender, 0);
+}
+function runPendingRerender(){
+  if(!rerenderPending || pointerDown) return;
+  const a = document.activeElement;
+  if(a && a.tagName === 'SELECT' && a.closest('tbody')){
+    a.addEventListener('blur', () => setTimeout(runPendingRerender, 0), { once:true });
+    return;
+  }
+  rerenderPending = false;
+  renderPreservingFocus(() => renderAll());
+}
+// Mémorise la case active (onglet, groupe, ligne, colonne) et la restaure après le redessin.
+function renderPreservingFocus(fn){
+  const a = document.activeElement;
+  let key = null;
+  if(a && a !== document.body){
+    const td = a.closest('td'), tr = a.closest('tr[data-row]'), page = a.closest('.page'), grp = a.closest('.group');
+    if(td && tr && page){
+      key = { page: page.id, group: grp ? grp.dataset.group : null, row: tr.dataset.row, cellIdx: td.cellIndex, tag: a.tagName,
+              start: (typeof a.selectionStart === 'number') ? a.selectionStart : null,
+              end: (typeof a.selectionEnd === 'number') ? a.selectionEnd : null };
+    }
+  }
+  fn();
+  if(!key || document.contains(a)) return;
+  const page = document.getElementById(key.page);
+  if(!page) return;
+  let scope = page;
+  if(key.group !== null){
+    scope = [...page.querySelectorAll('.group')].find(g => g.dataset.group === key.group) || page;
+  }
+  const tr = scope.querySelector(`tr[data-row="${key.row}"]`);
+  const td = tr && tr.cells[key.cellIdx];
+  const el = td && td.querySelector(key.tag.toLowerCase());
+  if(!el) return;
+  el.focus();
+  if(key.start !== null){ try{ el.setSelectionRange(key.start, key.end); }catch(e){} }
 }
 
 const CALC_FORMULAS = {
@@ -984,14 +1071,15 @@ function pastilleClass(fraisPct){
 }
 
 /* ---------- Accueil ---------- */
-// Un claim Abandonné ou Perdu n'entre pas dans la dépense (les En cours y entrent, avec leur total provisoire).
-function claimCounted(statut){ return statut !== 'Abandonné' && statut !== 'Perdu'; }
+// Statut Abandonné supprimé (un claim abandonné s'efface). Une ligne encore marquée Abandonné dans le Sheet
+// reste hors dépense en attendant d'être supprimée ; Perdu compte (l'argent est sorti).
+function claimCounted(statut){ return statut !== 'Abandonné'; }
 
 function renderAccueil(){
   // --- Collection (inchangé) ---
   const eventTotal = DATA.event.filter(r => claimCounted(cell(r,3))).reduce((s,r) => s + eventRowTotal(r), 0);
   const cbTotal = DATA.cb.filter(r => claimCounted(cell(r,16))).reduce((s,r) => s + cbRowTotal(r), 0);
-  const claims = DATA.event.length + DATA.cb.length;
+  const claims = DATA.event.filter(r => claimCounted(cell(r,3))).length + DATA.cb.filter(r => claimCounted(cell(r,16))).length;
   const revendu = DATA.ventes.reduce((s,r) => s + num(r,3), 0);
   const depenseTotale = eventTotal + cbTotal;
   const coutNet = depenseTotale - revendu;
@@ -1051,7 +1139,7 @@ function arSortValue(e, col){
   }
 }
 // Une ligne par event / CB ayant au moins une vente dont l'ID correspond à un claim de cet event / CB.
-// Achat = Total des claims de l'ID (hors Abandonné et Perdu) ; Vendu = Prix vente ; Bénéfices = Σ (Prix vente - Prix achat) ;
+// Achat = Total des claims de l'ID (hors Abandonné) ; Vendu = Prix vente ; Bénéfices = Σ (Prix vente - Prix achat) ;
 // Écart = Vendu - Achat. Les ventes sans claim correspondant n'apparaissent pas ici.
 function achatReventeEntries(){
   const claimIds = new Set([...DATA.event.map(r => String(cell(r,0))), ...DATA.cb.map(r => String(cell(r,0)))]);
@@ -1100,6 +1188,7 @@ function makeColumnResizer(storageKey, colCount, defaults, tableSelector){
     try{
       const stored = JSON.parse(localStorage.getItem(storageKey) || 'null');
       if(Array.isArray(stored) && stored.length === colCount) return stored;
+      if(Array.isArray(stored) && stored.length < colCount) return stored.concat(defaults.slice(stored.length));
     }catch(e){}
     return defaults.slice();
   }
@@ -1151,12 +1240,12 @@ function makeColumnResizer(storageKey, colCount, defaults, tableSelector){
   return { init };
 }
 
-// "", Claim, Vendeur, Statut, Init, Payé, EMS, Custom, Dom, Total, Nb PC, €/PC, Nb produit, €/produit, Frais %, ""
-const eventColResizer = makeColumnResizer('eventColWidths', 16,
-  [34,160,110,90,64,64,64,64,64,84,60,72,70,80,72,34], 'table.event-table');
-// "", Vendeur, Statut, Store, Album, Nb alb., Full, Incl., POB/membre, Nb POB, Init, Payé, EMS, Custom, Dom, Total, Frais %, ""
-const cbColResizer = makeColumnResizer('cbColWidths', 18,
-  [34,110,100,110,80,60,55,55,150,60,65,70,65,65,65,80,65,30], 'table.cb-table');
+// "", Claim, Vendeur, Statut, Init, Payé, EMS, Custom, Dom, Total, Nb PC, €/PC, Nb produit, €/produit, Frais %, "", ""
+const eventColResizer = makeColumnResizer('eventColWidths', 17,
+  [34,160,110,90,64,64,64,64,64,84,60,72,70,80,72,34,40], 'table.event-table');
+// "", Vendeur, Statut, Store, Album, Nb alb., Full, Incl., POB/membre, Nb POB, Init, Payé, EMS, Custom, Dom, Total, Frais %, "", ""
+const cbColResizer = makeColumnResizer('cbColWidths', 19,
+  [34,110,100,110,80,60,55,55,150,60,65,70,65,65,65,80,65,30,40], 'table.cb-table');
 // "", Event ou CB, Item, Acheteur, Prix vente, Prix achat, Bénéf, Nb PC, État, Date, ""
 const ventesColResizer = makeColumnResizer('ventesColWidths', 11,
   [34,180,160,130,95,95,85,60,110,110,70], 'table.ventes-table');
@@ -1205,7 +1294,7 @@ function fillSelectPreservingKV(id, placeholder, pairs){
 /* ---------- Filtre statut multi-select ---------- */
 let eventStatutFilter = [];
 let cbStatutFilter = [];
-const STATUT_OPTIONS = ["Terminé","En cours","Abandonné","Perdu"];
+const STATUT_OPTIONS = ["Terminé","En cours","Perdu"];
 
 function initStatutMultiselect(containerId, getSelected, setSelected, onChange){
   const container = document.getElementById(containerId);
@@ -1335,7 +1424,7 @@ function sortEventGroup(g, col){
 function eventTheadHtml(g){
   const gs = eventGroupSort[g];
   const ths = EVENT_COLS.map(([key,label]) => sortableThHtml(`sortEventGroup('${escapeAttr(g)}','${key}')`, key, label, gs)).join('');
-  return `<thead><tr><th></th>${ths}<th></th></tr></thead>`;
+  return `<thead><tr><th></th>${ths}<th></th><th></th></tr></thead>`;
 }
 
 /* ---------- Achat CB : tri indépendant par sous-bloc, toutes colonnes ---------- */
@@ -1376,7 +1465,7 @@ function sortCbGroup(g, col){
 function cbTheadHtml(g){
   const gs = cbGroupSort[g];
   const ths = CB_COLS.map(([key,label]) => sortableThHtml(`sortCbGroup('${escapeAttr(g)}','${key}')`, key, label, gs)).join('');
-  return `<thead><tr><th></th>${ths}<th></th></tr></thead>`;
+  return `<thead><tr><th></th>${ths}<th></th><th></th></tr></thead>`;
 }
 
 function renderEvent(){
@@ -1484,6 +1573,7 @@ function eventRowHtml(r){
       <td class="readonly-val mfield" data-mlabel="€/produit">${cpProd !== null ? cpProd.toFixed(2)+' €' : '—'}</td>
       <td class="readonly-val mfield mfield-left" data-mlabel="Frais % d'init">${fraisPctText(num(r,4), total)}</td>
       <td class="pastille-cell"><span class="price-dot ${pastilleClass(fraisPctE)}" title="% frais / init"></span></td>
+      <td class="row-actions"><button type="button" class="del" title="Supprimer" onclick="deleteClaimRow('event', ${r.rowIndex})">🗑</button></td>
     </tr>`;
 }
 
@@ -1634,6 +1724,7 @@ function cbRowHtml(r){
       <td class="cost-cell readonly-val mfield mfield-left" data-mlabel="Total">${total?fmtEuro(total):'—'}</td>
       <td class="readonly-val mfield" data-mlabel="Frais % d'init">${fraisPctText(num(r,9), total)}</td>
       <td class="pastille-cell"><span class="price-dot ${pastilleClass(fraisPctC)}" title="% frais / init"></span></td>
+      <td class="row-actions"><button type="button" class="del" title="Supprimer" onclick="deleteClaimRow('cb', ${r.rowIndex})">🗑</button></td>
     </tr>`;
 }
 
@@ -1930,7 +2021,9 @@ document.getElementById('evcb-search-x').addEventListener('click', function(){
 
 /* ===================== WIDGETS RÉUTILISABLES ===================== */
 function statutSelectHtml(sheetKey, rowIndex, colIdx, current){
-  const opts = ["Terminé","En cours","Abandonné","Perdu"];
+  const opts = ["Terminé","En cours","Perdu"];
+  // Valeur hors liste (ex. ancien Abandonné) : affichée telle quelle pour être repérée, plutôt que de montrer Terminé à tort.
+  if(current && !opts.includes(current)) opts.unshift(current);
   return `<select class="statut-pill ${statutClass(current)}" onchange="this.className='statut-pill '+({'Terminé':'statut-termine','En cours':'statut-encours','Abandonné':'statut-abandonne','Perdu':'statut-perdu'}[this.value]||''); saveCell('${sheetKey}', ${rowIndex}, ${colIdx}, this.value); ${sheetKey==='cb'?'renderCB();':sheetKey==='event'?'renderEvent();':''}">
     ${opts.map(o=>`<option ${o===current?'selected':''}>${o}</option>`).join('')}
   </select>`;
@@ -2285,6 +2378,12 @@ async function deleteVenteRow(rowIndex){
   if(!confirm('Supprimer cette vente ?')) return;
   const ok = await deleteRow('ventes', rowIndex);
   if(ok){ showSaved('✓ vente supprimée'); await loadAll(); }
+}
+
+async function deleteClaimRow(sheetKey, rowIndex){
+  if(!confirm('Supprimer ce claim ?')) return;
+  const ok = await deleteRow(sheetKey, rowIndex);
+  if(ok){ showSaved('✓ claim supprimé'); await loadAll(); }
 }
 
 async function deleteConcertRow(rowIndex){
