@@ -221,6 +221,8 @@
   .statut-encours{ background: var(--amber-soft); color: var(--amber); }
   .statut-abandonne{ background: var(--line-soft); color: var(--ink-faint); }
   .statut-perdu{ background: var(--danger-soft); color: var(--danger); }
+  .statut-date{ display:block; font-size:0.65rem; color: var(--ink-faint); margin-top:2px; text-align:center; white-space:nowrap; }
+  .statut-cree{ display:none; }
   .cost-cell{ font-weight:600; }
   td.pastille-cell{ text-align:center; }
   .price-dot{ width:9px; height:9px; border-radius:50%; display:inline-block; background: var(--grey-dot); }
@@ -404,6 +406,7 @@
       float:left; width:auto!important; margin:0 8px 10px 0; padding:0;
     }
     #page-event tbody tr td.mpill select, #page-cb tbody tr td.mpill select{ width:auto!important; }
+    .statut-cree{ display:block; }
 
     /* pastille couleur (dot) : affichée en ligne, à côté du label, plutôt qu'en bloc pleine largeur */
     #page-event tbody tr td.pastille-cell, #page-cb tbody tr td.pastille-cell{
@@ -650,8 +653,8 @@ const SCOPES = "https://www.googleapis.com/auth/spreadsheets";
 let tokenClient, accessToken = null, tokenExpiresAt = 0;
 
 const SHEETS = {
-  event: { name: "ACHAT_EVENT", width: 17 }, // col P (idx15) = Frais en % d'init (calc) ; col Q (idx16) = Nb produit
-  cb:    { name: "ACHAT_CB",    width: 21 }, // col U (idx20) = Frais en % d'init (calc)
+  event: { name: "ACHAT_EVENT", width: 19 }, // col P (idx15) = Frais en % d'init (calc) ; col Q (idx16) = Nb produit ; R (idx17) = Créé le ; S (idx18) = Terminé le
+  cb:    { name: "ACHAT_CB",    width: 23 }, // col U (idx20) = Frais en % d'init (calc) ; V (idx21) = Créé le ; W (idx22) = Terminé le
   ventes:{ name: "VENTES",      width: 10 },
   gom:   { name: "GOM",         width: 5  }, // col A (idx0) = ID (clé stable) ; Nom en idx1
   evcb:  { name: "EVENTS_CB",   width: 4  }, // col A (idx0) = ID (clé stable) ; Nom en idx1
@@ -957,6 +960,39 @@ function renderPreservingFocus(fn){
   if(!el) return;
   el.focus();
   if(key.start !== null){ try{ el.setSelectionRange(key.start, key.end); }catch(e){} }
+}
+
+/* ---------- Dates de création et de réception (passage en Terminé) ---------- */
+const STATUT_COLS = {
+  event: { statut: 3,  cree: 17, termine: 18 },
+  cb:    { statut: 16, cree: 21, termine: 22 },
+};
+function todayIso(){ const d = new Date(); return calIso(d.getFullYear(), d.getMonth(), d.getDate()); }
+function fmtDay(v, withYear){
+  const k = concertDateKey(v);
+  const m = k && /^(\d{4})-(\d{2})-(\d{2})$/.exec(k);
+  if(!m) return k || '';
+  return withYear ? `${m[3]}/${m[2]}/${m[1]}` : `${m[3]}/${m[2]}`;
+}
+// Passage en Terminé : date du jour. Sortie de Terminé : date effacée.
+function saveStatut(sheetKey, rowIndex, value){
+  const c = STATUT_COLS[sheetKey];
+  const row = DATA[sheetKey].find(r => r.rowIndex === rowIndex);
+  const before = row ? cell(row, c.statut) : '';
+  const hadDate = row ? cell(row, c.termine) !== '' : false;
+  saveCell(sheetKey, rowIndex, c.statut, value);
+  if(value === 'Terminé' && before !== 'Terminé') saveCell(sheetKey, rowIndex, c.termine, todayIso());
+  else if(value !== 'Terminé' && hadDate) saveCell(sheetKey, rowIndex, c.termine, '');
+}
+function statutCellHtml(sheetKey, r){
+  const c = STATUT_COLS[sheetKey];
+  const statut = cell(r, c.statut), cree = cell(r, c.cree);
+  const recu = statut === 'Terminé' ? cell(r, c.termine) : '';
+  const title = [recu ? 'Reçu le ' + fmtDay(recu, true) : '', cree ? 'Créé le ' + fmtDay(cree, true) : ''].filter(Boolean).join(' · ');
+  return `<td class="mpill"${title ? ` title="${escapeAttr(title)}"` : ''}>${statutSelectHtml(sheetKey, r.rowIndex, c.statut, statut)}`
+    + (recu ? `<span class="statut-date">${escapeHtml(fmtDay(recu))}</span>` : '')
+    + (cree ? `<span class="statut-date statut-cree">créé ${escapeHtml(fmtDay(cree))}</span>` : '')
+    + `</td>`;
 }
 
 const CALC_FORMULAS = {
@@ -1399,7 +1435,7 @@ function eventSortValue(r, col){
   switch(col){
     case 'claim': return cell(r,1).toLowerCase();
     case 'vendeur': return gomName(cell(r,2)).toLowerCase();
-    case 'statut': return cell(r,3).toLowerCase();
+    case 'statut': return cell(r,3) === 'Terminé' ? concertDateKey(cell(r,18)) : null;
     case 'init': return num(r,4);
     case 'paye': return cell(r,5).toLowerCase();
     case 'ems': return num(r,6);
@@ -1418,7 +1454,7 @@ let eventGroupSort = {}; // { groupId: {col, dir} }
 function sortEventGroup(g, col){
   const cur = eventGroupSort[g];
   if(cur && cur.col === col) cur.dir = -cur.dir;
-  else eventGroupSort[g] = { col, dir: 1 };
+  else eventGroupSort[g] = { col, dir: col === 'statut' ? -1 : 1 };
   renderEvent();
 }
 function eventTheadHtml(g){
@@ -1437,7 +1473,7 @@ function cbSortValue(r, col){
   const total = cbRowTotal(r);
   switch(col){
     case 'vendeur': return gomName(cell(r,1)).toLowerCase();
-    case 'statut': return cell(r,16).toLowerCase();
+    case 'statut': return cell(r,16) === 'Terminé' ? concertDateKey(cell(r,22)) : null;
     case 'store': return cell(r,2).toLowerCase();
     case 'album': return cell(r,3).toLowerCase();
     case 'nbalb': return num(r,4);
@@ -1459,7 +1495,7 @@ let cbGroupSort = {}; // { groupId: {col, dir} }
 function sortCbGroup(g, col){
   const cur = cbGroupSort[g];
   if(cur && cur.col === col) cur.dir = -cur.dir;
-  else cbGroupSort[g] = { col, dir: 1 };
+  else cbGroupSort[g] = { col, dir: col === 'statut' ? -1 : 1 };
   renderCB();
 }
 function cbTheadHtml(g){
@@ -1560,7 +1596,7 @@ function eventRowHtml(r){
       <td class="claim-icon"><button class="pencil ${comment?'has-comment':''}" title="Commentaire" onclick="openCommentModal('event', ${r.rowIndex}, ${JSON.stringify(cell(r,1)||'ce claim').replace(/"/g,'&quot;')})">✎</button></td>
       <td class="mtitle"><input class="cell-input claim-text-input" value="${escapeAttr(cell(r,1))}" onblur="saveCell('event', ${r.rowIndex}, 1, this.value)"></td>
       <td class="mpill">${vendeurSelectHtml('event', r.rowIndex, 2, cell(r,2))}</td>
-      <td class="mpill">${statutSelectHtml('event', r.rowIndex, 3, cell(r,3))}</td>
+      ${statutCellHtml('event', r)}
       <td class="mfield mfield-left" data-mlabel="Init"><input type="text" class="cell-input narrow" value="${escapeAttr(cell(r,4))}" onblur="saveCell('event', ${r.rowIndex}, 4, this.value)"></td>
       <td class="mfield" data-mlabel="Payé">${ouiNonSelectHtml('event', r.rowIndex, 5, cell(r,5))}</td>
       <td class="mfield mfield-left" data-mlabel="EMS"><input type="text" class="cell-input narrow" value="${escapeAttr(cell(r,6))}" onblur="saveCell('event', ${r.rowIndex}, 6, this.value)"></td>
@@ -1708,7 +1744,7 @@ function cbRowHtml(r){
     <tr data-row="${r.rowIndex}">
       <td class="claim-icon"><button class="pencil ${comment?'has-comment':''}" title="Commentaire" onclick="openCommentModal('cb', ${r.rowIndex}, ${JSON.stringify(cell(r,1)||'ce claim').replace(/"/g,'&quot;')})">✎</button></td>
       <td class="mpill">${vendeurSelectHtml('cb', r.rowIndex, 1, cell(r,1))}</td>
-      <td class="mpill">${statutSelectHtml('cb', r.rowIndex, 16, cell(r,16))}</td>
+      ${statutCellHtml('cb', r)}
       <td class="mfield mfield-left" data-mlabel="Store"><input type="text" class="cell-input" value="${escapeAttr(cell(r,2))}" onblur="saveCell('cb', ${r.rowIndex}, 2, this.value)"></td>
       <td class="mfield" data-mlabel="Album">${albumSelectHtml('cb', r.rowIndex, 3, cell(r,3))}</td>
       <td class="mfield mfield-left" data-mlabel="Nb alb."><input type="text" class="cell-input narrow" value="${escapeAttr(cell(r,4))}" onblur="saveCell('cb', ${r.rowIndex}, 4, this.value)"></td>
@@ -2024,7 +2060,7 @@ function statutSelectHtml(sheetKey, rowIndex, colIdx, current){
   const opts = ["Terminé","En cours","Perdu"];
   // Valeur hors liste (ex. ancien Abandonné) : affichée telle quelle pour être repérée, plutôt que de montrer Terminé à tort.
   if(current && !opts.includes(current)) opts.unshift(current);
-  return `<select class="statut-pill ${statutClass(current)}" onchange="this.className='statut-pill '+({'Terminé':'statut-termine','En cours':'statut-encours','Abandonné':'statut-abandonne','Perdu':'statut-perdu'}[this.value]||''); saveCell('${sheetKey}', ${rowIndex}, ${colIdx}, this.value); ${sheetKey==='cb'?'renderCB();':sheetKey==='event'?'renderEvent();':''}">
+  return `<select class="statut-pill ${statutClass(current)}" onchange="this.className='statut-pill '+({'Terminé':'statut-termine','En cours':'statut-encours','Abandonné':'statut-abandonne','Perdu':'statut-perdu'}[this.value]||''); ${STATUT_COLS[sheetKey] ? `saveStatut('${sheetKey}', ${rowIndex}, this.value)` : `saveCell('${sheetKey}', ${rowIndex}, ${colIdx}, this.value)`}; ${sheetKey==='cb'?'renderCB();':sheetKey==='event'?'renderEvent();':''}">
     ${opts.map(o=>`<option ${o===current?'selected':''}>${o}</option>`).join('')}
   </select>`;
 }
@@ -2317,13 +2353,13 @@ async function submitComment(){
 /* ===================== AJOUT DE LIGNES ===================== */
 async function addEventClaim(eventId){
   const row = new Array(SHEETS.event.width).fill("");
-  row[0] = eventId; row[3] = "En cours"; row[5] = "Non";
+  row[0] = eventId; row[3] = "En cours"; row[5] = "Non"; row[STATUT_COLS.event.cree] = todayIso();
   await appendRow('event', row);
   await loadAll();
 }
 async function addCbClaim(cbId){
   const row = new Array(SHEETS.cb.width).fill("");
-  row[0] = cbId; row[3] = "NA"; row[10] = "Non"; row[16] = "En cours";
+  row[0] = cbId; row[3] = "NA"; row[10] = "Non"; row[16] = "En cours"; row[STATUT_COLS.cb.cree] = todayIso();
   await appendRow('cb', row);
   await loadAll();
 }
