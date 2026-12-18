@@ -151,10 +151,21 @@ function cotisationsSocialesTNS(remBrute, dividendes, params) {
   const abattement = Math.min(Math.max(abattementBrut, abattementPlancher), abattementPlafond);
   const assietteSociale = Math.max(revenuBrutAssiette - abattement, 0);
 
-  function tranche(base, mult, plafondBas, plafondHaut, taux) {
-    const bas = plafondBas * mult, haut = (plafondHaut === Infinity ? Infinity : plafondHaut * mult);
-    const assietteTranche = Math.min(Math.max(base, bas), haut) - bas;
-    return Math.max(assietteTranche, 0) * taux;
+  // Taux progressif (sémantique mon-entreprise / publicodes, vérifiée sur l'appel URSSAF 2027) :
+  // le taux est interpolé linéairement entre les plafonds successifs (0 avant le premier), arrondi
+  // à 0,01 %, puis appliqué à TOUTE l'assiette — et non tranche par tranche.
+  // points : [[multiple du PASS, taux atteint à ce plafond], ...]
+  function tauxProgressif(base, points) {
+    const x = base / PASS;
+    let xPrec = 0, tPrec = 0;
+    for (const [xP, t] of points) {
+      if (x <= xP) {
+        const taux = tPrec + (t - tPrec) * (x - xPrec) / (xP - xPrec);
+        return Math.round(taux * 10000) / 10000;
+      }
+      xPrec = xP; tPrec = t;
+    }
+    return Math.round(points[points.length - 1][1] * 10000) / 10000;
   }
 
   const retraiteBase =
@@ -165,16 +176,21 @@ function cotisationsSocialesTNS(remBrute, dividendes, params) {
     Math.min(assietteSociale, PASS) * params.retraiteComplT1 +
     (Math.min(assietteSociale, 4 * PASS) - Math.min(assietteSociale, PASS)) * params.retraiteComplT2;
 
-  const maladieTranches = [
-    [0, 0.20, params.maladieT1], [0.20, 0.40, params.maladieT2], [0.40, 0.60, params.maladieT3],
-    [0.60, 1.10, params.maladieT4], [1.10, 2.00, params.maladieT5], [2.00, 3.00, params.maladieT6],
+  // Maladie : taux progressif (taux atteint aux plafonds 20 / 40 / 60 / 110 / 200 / 300 % du PASS)
+  // appliqué à toute l'assiette jusqu'à 3 PASS, puis 6,5 % au-delà de 3 PASS.
+  const maladiePoints = [
+    [0.20, params.maladieT1], [0.40, params.maladieT2], [0.60, params.maladieT3],
+    [1.10, params.maladieT4], [2.00, params.maladieT5], [3.00, params.maladieT6],
   ];
-  let maladie = 0;
-  maladieTranches.forEach(([lo, hi, taux]) => { maladie += tranche(assietteSociale, PASS, lo, hi, taux); });
+  const TAUX_MALADIE_AU_DELA_3PASS = 0.065;
+  const maladie = Math.min(assietteSociale, 3 * PASS) * tauxProgressif(assietteSociale, maladiePoints)
+                + Math.max(assietteSociale - 3 * PASS, 0) * TAUX_MALADIE_AU_DELA_3PASS;
 
   const IJ = Math.min(assietteSociale, 5 * PASS) * params.ijMaladie;
   const invaliditeDeces = Math.min(assietteSociale, PASS) * params.invaliditeDeces;
-  const allocFamiliales = tranche(assietteSociale, PASS, 1.10, 1.40, params.allocFamiliales);
+  // Allocations familiales : taux progressif de 0 % (110 % du PASS) à 3,10 % (140 % du PASS),
+  // appliqué à toute l'assiette ; 3,10 % sur la totalité au-delà de 140 % du PASS.
+  const allocFamiliales = assietteSociale * tauxProgressif(assietteSociale, [[1.10, 0], [1.40, params.allocFamiliales]]);
   const CSGCRDSDeductible = assietteSociale * params.csgDeductible;
   const CSGCRDSNonDeductible = assietteSociale * params.csgNonDeductible;
 
