@@ -722,7 +722,7 @@ function showSaved(msg, isErr){
   els.globalSaved.classList.toggle('err', !!isErr);
   els.globalSaved.classList.add('show');
   clearTimeout(showSaved._t);
-  showSaved._t = setTimeout(()=> els.globalSaved.classList.remove('show'), 1800);
+  showSaved._t = setTimeout(()=> els.globalSaved.classList.remove('show'), isErr ? 8000 : 1800);
 }
 
 window.addEventListener('load', () => {
@@ -793,12 +793,35 @@ async function ensureFreshToken(){
   }
 }
 
-async function apiFetch(url, options={}, _retried=false){
+// Délais entre deux essais : 67 s au total, plus que la minute du quota d'écriture de Google.
+const RETRY_DELAYS = [2000, 5000, 10000, 20000, 30000];
+const wait = ms => new Promise(r => setTimeout(r, ms));
+
+async function apiFetchOnce(url, options={}, _retried=false){
   await ensureFreshToken();
-  const res = await fetch(url, { ...options, headers: { ...(options.headers||{}), Authorization: `Bearer ${accessToken}` } });
-  if(res.status === 401 && !_retried){ await requestToken(''); return apiFetch(url, options, true); }
-  if(!res.ok){ const t = await res.text(); throw new Error(`API ${res.status}: ${t}`); }
+  let res;
+  try{
+    res = await fetch(url, { ...options, headers: { ...(options.headers||{}), Authorization: `Bearer ${accessToken}` } });
+  }catch(e){
+    throw Object.assign(new Error('pas de connexion'), { status: 0 });
+  }
+  if(res.status === 401 && !_retried){ await requestToken(''); return apiFetchOnce(url, options, true); }
+  if(!res.ok){
+    console.error('API', res.status, await res.text());
+    throw Object.assign(new Error(res.status === 429 ? 'Google limite les envois, réessaie dans une minute' : `erreur Google ${res.status}`), { status: res.status });
+  }
   return res.json();
+}
+// Seul le blocage de quota (429) est relancé ici : Google n'a alors rien exécuté, donc aucun risque de doublon.
+async function apiFetch(url, options={}){
+  for(let i = 0; ; i++){
+    try{ return await apiFetchOnce(url, options); }
+    catch(e){
+      if(e.status !== 429 || i >= RETRY_DELAYS.length) throw e;
+      showSaved('Google est saturé, nouvel essai…');
+      await wait(RETRY_DELAYS[i]);
+    }
+  }
 }
 
 function colLetter(n){ // 0-based index -> A1 letter
@@ -837,6 +860,10 @@ async function loadAllInner(){
     });
     await loadBareme();
     await loadConcerts();
+    unsaved.forEach(u => {
+      const row = DATA[u.sheetKey].find(r => r.rowIndex === u.rowIndex);
+      if(row) row.cells[u.colIdx] = u.value;
+    });
     setStatus("");
     lastLoadAt = Date.now();
     rerenderPending = false;
@@ -890,22 +917,44 @@ function concertTotal(r){ return num(r,5) + num(r,6) + num(r,7) + num(r,8); } //
 
 /* ===================== SAVE HELPERS ===================== */
 // Écrit une seule cellule — ne touche jamais aux colonnes formule.
+// Saisies en cours d'envoi ou en échec : une valeur identique n'est renvoyée que si elle figure ici en échec.
+const unsaved = new Set();
+let redrawing = false;
 async function saveCell(sheetKey, rowIndex, colIdx, value){
-  // Mise à jour optimiste du cache local, pour que les re-render immédiats (KPI, pastille) soient justes.
+  // Brave et Chrome déclenchent "blur" quand un redessin retire la case active : ce n'est pas une saisie.
+  if(redrawing) return true;
   const row = DATA[sheetKey].find(r => r.rowIndex === rowIndex);
+  const previous = [...unsaved].find(u => u.sheetKey === sheetKey && u.rowIndex === rowIndex && u.colIdx === colIdx);
+  if(row && String(cell(row, colIdx)) === String(value) && !(previous && previous.failed)) return true;
+
+  // Mise à jour optimiste du cache local, pour que les re-render immédiats (KPI, pastille) soient justes.
   if(row) row.cells[colIdx] = value;
   scheduleRerender();
 
+  if(previous) unsaved.delete(previous);
+  const entry = { sheetKey, rowIndex, colIdx, value, failed: false };
+  unsaved.add(entry);
   const sheet = SHEETS[sheetKey];
-  const range = `${sheet.name}!${colLetter(colIdx)}${rowIndex}`;
-  const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/${encodeURIComponent(range)}?valueInputOption=USER_ENTERED`;
-  try{
-    await apiFetch(url, { method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ range, values: [[value]] }) });
-    showSaved();
-    return true;
-  }catch(e){
-    showSaved("✕ échec : " + e.message, true);
-    return false;
+  for(let i = 0; ; i++){
+    // Remplacée par une saisie plus récente, ou ligne supprimée entre-temps : rien à envoyer.
+    if(!unsaved.has(entry)) return true;
+    const range = `${sheet.name}!${colLetter(colIdx)}${entry.rowIndex}`;
+    const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/${encodeURIComponent(range)}?valueInputOption=USER_ENTERED`;
+    try{
+      await apiFetchOnce(url, { method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ range, values: [[value]] }) });
+      unsaved.delete(entry);
+      showSaved();
+      return true;
+    }catch(e){
+      const retryable = e.status === 0 || e.status === 429 || e.status >= 500;
+      if(!retryable || i >= RETRY_DELAYS.length){
+        entry.failed = true;
+        showSaved(`✕ non enregistré : ${e.message}. Repasse dans la case pour renvoyer.`, true);
+        return false;
+      }
+      showSaved(e.status === 0 ? 'Pas de connexion, nouvel essai…' : 'Google est saturé, nouvel essai…');
+      await wait(RETRY_DELAYS[i]);
+    }
   }
 }
 
@@ -942,11 +991,13 @@ function renderPreservingFocus(fn){
     const td = a.closest('td'), tr = a.closest('tr[data-row]'), page = a.closest('.page'), grp = a.closest('.group');
     if(td && tr && page){
       key = { page: page.id, group: grp ? grp.dataset.group : null, row: tr.dataset.row, cellIdx: td.cellIndex, tag: a.tagName,
+              typed: (a.tagName === 'INPUT' && a.value !== a.defaultValue) ? a.value : null,
               start: (typeof a.selectionStart === 'number') ? a.selectionStart : null,
               end: (typeof a.selectionEnd === 'number') ? a.selectionEnd : null };
     }
   }
-  fn();
+  redrawing = true;
+  try{ fn(); } finally{ redrawing = false; }
   if(!key || document.contains(a)) return;
   const page = document.getElementById(key.page);
   if(!page) return;
@@ -958,6 +1009,7 @@ function renderPreservingFocus(fn){
   const td = tr && tr.cells[key.cellIdx];
   const el = td && td.querySelector(key.tag.toLowerCase());
   if(!el) return;
+  if(key.typed !== null) el.value = key.typed;
   el.focus();
   if(key.start !== null){ try{ el.setSelectionRange(key.start, key.end); }catch(e){} }
 }
@@ -996,8 +1048,8 @@ function statutCellHtml(sheetKey, r){
 }
 
 const CALC_FORMULAS = {
-  event: (r) => ({ 9: `=SUM(E${r},G${r}:I${r})`, 11: `=IFERROR(J${r}/K${r},"")`, 15: `=IFERROR((J${r}-E${r})/E${r},"")` }),
-  cb:    (r) => ({ 14: `=SUM(J${r},L${r}:N${r})`, 15: `=IFERROR(O${r}/F${r},"")`, 20: `=IFERROR((O${r}-J${r})/J${r},"")` }),
+  event: (r) => ({ 9: `=SUM(E${r};G${r}:I${r})`, 11: `=IFERROR(J${r}/K${r};"")`, 15: `=IFERROR((J${r}-E${r})/E${r};"")` }),
+  cb:    (r) => ({ 14: `=SUM(J${r};L${r}:N${r})`, 15: `=IFERROR(O${r}/F${r};"")`, 20: `=IFERROR((O${r}-J${r})/J${r};"")` }),
   ventes:(r) => ({ 5: `=D${r}-E${r}` }),
 };
 
@@ -1748,7 +1800,7 @@ function cbRowHtml(r){
       <td class="mfield mfield-left" data-mlabel="Store"><input type="text" class="cell-input" value="${escapeAttr(cell(r,2))}" onblur="saveCell('cb', ${r.rowIndex}, 2, this.value)"></td>
       <td class="mfield" data-mlabel="Album">${albumSelectHtml('cb', r.rowIndex, 3, cell(r,3))}</td>
       <td class="mfield mfield-left" data-mlabel="Nb alb."><input type="text" class="cell-input narrow" value="${escapeAttr(cell(r,4))}" onblur="saveCell('cb', ${r.rowIndex}, 4, this.value)"></td>
-      <td class="mfield" data-mlabel="Full"><input type="text" class="cell-input narrow" value="${escapeAttr(cell(r,5))}" onblur="saveCell('cb', ${r.rowIndex}, 5, this.value); renderCB();"></td>
+      <td class="mfield" data-mlabel="Full"><input type="text" class="cell-input narrow" value="${escapeAttr(cell(r,5))}" onblur="saveCell('cb', ${r.rowIndex}, 5, this.value)"></td>
       <td class="mfield mfield-left" data-mlabel="Incl."><input type="text" class="cell-input narrow" value="${escapeAttr(cell(r,6))}" onblur="saveCell('cb', ${r.rowIndex}, 6, this.value)"></td>
       <td class="pob-cell mfield" data-mlabel="POB / membre"><input type="text" value="${escapeAttr(cell(r,7))}" onblur="saveCell('cb', ${r.rowIndex}, 7, this.value)"></td>
       <td class="mfield mfield-left" data-mlabel="Nb POB"><input type="text" class="cell-input narrow" value="${escapeAttr(cell(r,8))}" onblur="saveCell('cb', ${r.rowIndex}, 8, this.value)"></td>
@@ -1827,8 +1879,8 @@ function renderVentes(){
       <td class="mtitle mpill">${evcbSelectHtml('ventes', r.rowIndex, 0, cell(r,0))}</td>
       <td class="mfield mfield-left" data-mlabel="Item"><input type="text" class="cell-input vwide" value="${escapeAttr(cell(r,1))}" onblur="saveCell('ventes', ${r.rowIndex}, 1, this.value)"></td>
       <td class="mfield" data-mlabel="Acheteur"><input type="text" class="cell-input vwide" value="${escapeAttr(cell(r,2))}" onblur="saveCell('ventes', ${r.rowIndex}, 2, this.value)"></td>
-      <td class="mfield mfield-left" data-mlabel="Prix vente"><input type="text" class="cell-input narrow" value="${escapeAttr(cell(r,3))}" onblur="saveCell('ventes', ${r.rowIndex}, 3, this.value); renderVentes();"></td>
-      <td class="mfield" data-mlabel="Prix achat"><input type="text" class="cell-input narrow" value="${escapeAttr(cell(r,4))}" onblur="saveCell('ventes', ${r.rowIndex}, 4, this.value); renderVentes();"></td>
+      <td class="mfield mfield-left" data-mlabel="Prix vente"><input type="text" class="cell-input narrow" value="${escapeAttr(cell(r,3))}" onblur="saveCell('ventes', ${r.rowIndex}, 3, this.value)"></td>
+      <td class="mfield" data-mlabel="Prix achat"><input type="text" class="cell-input narrow" value="${escapeAttr(cell(r,4))}" onblur="saveCell('ventes', ${r.rowIndex}, 4, this.value)"></td>
       <td class="cost-cell readonly-val mfield mfield-left" data-mlabel="Bénéf">${fmtEuro(benef)}</td>
       <td class="mfield" data-mlabel="Nb PC"><input type="text" class="cell-input narrow" value="${escapeAttr(cell(r,6))}" onblur="saveCell('ventes', ${r.rowIndex}, 6, this.value)"></td>
       <td class="mfield mfield-left" data-mlabel="État">${statutSelectHtml('ventes', r.rowIndex, 7, cell(r,7))}</td>
@@ -1882,8 +1934,8 @@ function concertsTheadHtml(){
   const ths = CONCERTS_COLS.map(([key,label]) => sortableThHtml(`sortConcertsBy('${key}')`, key, label, concertsSort)).join('');
   return `<tr><th></th>${ths}<th></th></tr>`;
 }
-function concertInputHtml(r, colIdx, cls, rerender){
-  return `<input type="text" class="cell-input ${cls}" value="${escapeAttr(cell(r,colIdx))}" onblur="saveCell('concerts', ${r.rowIndex}, ${colIdx}, this.value)${rerender ? '; renderConcerts();' : ''}">`;
+function concertInputHtml(r, colIdx, cls){
+  return `<input type="text" class="cell-input ${cls}" value="${escapeAttr(cell(r,colIdx))}" onblur="saveCell('concerts', ${r.rowIndex}, ${colIdx}, this.value)">`;
 }
 function renderConcerts(){
   document.getElementById('concerts-thead').innerHTML = concertsTheadHtml();
@@ -1922,14 +1974,14 @@ function renderConcerts(){
     <tr data-row="${r.rowIndex}">
       <td class="claim-icon"><button class="pencil ${comment?'has-comment':''}" title="Commentaire" onclick="openCommentModal('concerts', ${r.rowIndex}, ${JSON.stringify(label).replace(/"/g,'&quot;')})">✎</button></td>
       <td class="mfield mfield-left" data-mlabel="Date"><input type="text" readonly class="cell-input date-input concert-date-input" placeholder="AAAA-MM-JJ" value="${escapeAttr(cell(r,0))}" onclick="openDatePopover(this, ${r.rowIndex})"></td>
-      <td class="mtitle mfield-full" data-mlabel="Artiste / tournée">${concertInputHtml(r, 3, 'wide', false)}</td>
-      <td class="mfield mfield-left" data-mlabel="Ville">${concertInputHtml(r, 1, 'wide-lieu', false)}</td>
-      <td class="mfield" data-mlabel="Salle">${concertInputHtml(r, 2, 'wide', false)}</td>
-      <td class="mfield-full" data-mlabel="Type de billet">${concertInputHtml(r, 4, 'wide-lieu', false)}</td>
-      <td class="mfield mfield-left" data-mlabel="Billet">${concertInputHtml(r, 5, 'narrow', true)}</td>
-      <td class="mfield" data-mlabel="Transport">${concertInputHtml(r, 6, 'narrow', true)}</td>
-      <td class="mfield mfield-left" data-mlabel="Hébergement">${concertInputHtml(r, 7, 'narrow', true)}</td>
-      <td class="mfield" data-mlabel="Autres">${concertInputHtml(r, 8, 'narrow', true)}</td>
+      <td class="mtitle mfield-full" data-mlabel="Artiste / tournée">${concertInputHtml(r, 3, 'wide')}</td>
+      <td class="mfield mfield-left" data-mlabel="Ville">${concertInputHtml(r, 1, 'wide-lieu')}</td>
+      <td class="mfield" data-mlabel="Salle">${concertInputHtml(r, 2, 'wide')}</td>
+      <td class="mfield-full" data-mlabel="Type de billet">${concertInputHtml(r, 4, 'wide-lieu')}</td>
+      <td class="mfield mfield-left" data-mlabel="Billet">${concertInputHtml(r, 5, 'narrow')}</td>
+      <td class="mfield" data-mlabel="Transport">${concertInputHtml(r, 6, 'narrow')}</td>
+      <td class="mfield mfield-left" data-mlabel="Hébergement">${concertInputHtml(r, 7, 'narrow')}</td>
+      <td class="mfield" data-mlabel="Autres">${concertInputHtml(r, 8, 'narrow')}</td>
       <td class="cost-cell readonly-val mfield mfield-left" data-mlabel="Total">${t ? fmtEuro(t) : '—'}</td>
       <td class="row-actions">
         <button type="button" title="Dupliquer (tout sauf la date)" onclick="openConcertModal(${r.rowIndex})">⧉</button>
@@ -2354,13 +2406,15 @@ async function submitComment(){
 async function addEventClaim(eventId){
   const row = new Array(SHEETS.event.width).fill("");
   row[0] = eventId; row[3] = "En cours"; row[5] = "Non"; row[STATUT_COLS.event.cree] = todayIso();
-  await appendRow('event', row);
+  try{ await appendRow('event', row); }
+  catch(e){ showSaved('✕ claim non ajouté : ' + e.message, true); return; }
   await loadAll();
 }
 async function addCbClaim(cbId){
   const row = new Array(SHEETS.cb.width).fill("");
   row[0] = cbId; row[3] = "NA"; row[10] = "Non"; row[16] = "En cours"; row[STATUT_COLS.cb.cree] = todayIso();
-  await appendRow('cb', row);
+  try{ await appendRow('cb', row); }
+  catch(e){ showSaved('✕ claim non ajouté : ' + e.message, true); return; }
   await loadAll();
 }
 document.getElementById('event-add-group').addEventListener('click', async () => {
@@ -2400,9 +2454,14 @@ async function deleteRow(sheetKey, rowIndex){
   if(sheetId === undefined){ showSaved('✕ échec : sheetId introuvable', true); return false; }
   const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}:batchUpdate`;
   try{
-    await apiFetch(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
+    await apiFetchOnce(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
       requests: [{ deleteDimension: { range: { sheetId, dimension: 'ROWS', startIndex: rowIndex-1, endIndex: rowIndex } } }]
     }) });
+    unsaved.forEach(u => {
+      if(u.sheetKey !== sheetKey) return;
+      if(u.rowIndex === rowIndex) unsaved.delete(u);
+      else if(u.rowIndex > rowIndex) u.rowIndex--;
+    });
     return true;
   }catch(e){
     showSaved('✕ échec suppression : ' + e.message, true);
