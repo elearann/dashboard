@@ -2238,10 +2238,10 @@ async function submitGomModal(){
   try{
     const newId = nextRefId('gom');
     await appendRow('gom', [newId, nom, lieu, canal, commentaire]);
+    const ctx = pendingVendeurCtx; // closeModal remet ce contexte à zéro
     closeModal('modal-gom');
     await loadAll();
-    if(pendingVendeurCtx){
-      const ctx = pendingVendeurCtx; pendingVendeurCtx = null;
+    if(ctx){
       await saveCell(ctx.sheetKey, ctx.rowIndex, ctx.colIdx, newId);
       renderAll();
     }
@@ -2266,10 +2266,10 @@ async function submitEvcbModal(){
   try{
     const newId = nextRefId('evcb');
     await appendRow('evcb', [newId, nom, type, commentaire]);
+    const ctx = pendingEvcbCtx; // closeModal remet ce contexte à zéro
     closeModal('modal-evcb');
     await loadAll();
-    if(pendingEvcbCtx){
-      const ctx = pendingEvcbCtx; pendingEvcbCtx = null;
+    if(ctx){
       await saveCell(ctx.sheetKey, ctx.rowIndex, ctx.colIdx, newId);
       renderAll();
     }
