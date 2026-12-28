@@ -237,10 +237,10 @@ function calculerScenario(scn, params, bareme) {
   // société et déduite de son bénéfice (cf calculDividendes ci-dessous).
   const cotRem = cotisationsSocialesTNS(remBrute, 0, params);
   const remNette = remBrute - cotRem.total;
-  // Facture de cotisations globale réelle (rému + fraction dividendes >10%), affichée à titre
-  // informatif — c'est le vrai total que la société règle à l'URSSAF.
   // ---- 1bis. Dividendes (mode PFU, cotisations prises en charge par la société) ----
   const div = calculDividendes(dividendesBruts, remBrute, params);
+  // Facture de cotisations globale réelle (rému + fraction dividendes >10%), affichée à titre
+  // informatif — c'est le vrai total que la société règle à l'URSSAF.
   const cot = cotisationsSocialesTNS(remBrute + div.cotisationsSurDividendes, fractionCotisationsDividendes, params);
 
   // ---- 2. Société ----
@@ -280,6 +280,7 @@ function calculerScenario(scn, params, bareme) {
     if (assietteTranche > 0) IR += assietteTranche * t.taux;
   });
   const TMI = trouverTMI(revenuImposable, bareme);
+  const { ecartSeuil41, surcout41 } = calculSeuil41(revenuImposable, bareme);
 
   // ---- 6. Résultats finaux ----
   // Cascade cash (cf Notion §8 "Cash") : le 154 ne transite jamais par le compte perso (la
@@ -292,6 +293,12 @@ function calculerScenario(scn, params, bareme) {
   const revenuNetEnPoche = cashApresPER - IR + div.netDividendes;
   const totalPrelevements = cotRem.total + IS + IR + div.totalPrelevementsDividendes;
   const tauxPrelevementGlobal = scn.CA > 0 ? totalPrelevements / scn.CA : 0;
+  // Taux sur ce qui revient à l'associée (rémunération + dividendes, retirés ou laissés en compte
+  // courant), hors IS : celui des bénéfices distribués a déjà été payé les années précédentes.
+  const coutTotalVerse = remBrute + dividendesBruts + div.cotisationsSurDividendes;
+  const tauxSurVerse = coutTotalVerse > 0 ? (totalPrelevements - IS) / coutTotalVerse : 0;
+  // Report à nouveau non renseigné pour l'année -> pas d'alerte.
+  const dividendesDepassent = params.reportANouveau !== null && dividendesBruts > params.reportANouveau;
 
   return {
     remBrute, remNette,
@@ -299,12 +306,12 @@ function calculerScenario(scn, params, bareme) {
     ...cot,
     un_GB,
     plafond154_15, plafond154_10, strate15Utilisee, strate10Utilisee, per154Depasse,
-    revenuImposable, IR, TMI,
-    ...div,
+    revenuImposable, IR, TMI, partSeuil41: Math.max(ecartSeuil41, 0), ecartSeuil41, surcout41,
+    ...div, reportANouveau: params.reportANouveau, dividendesDepassent,
     virementPerso, virementPersoMensuel: virementPerso / 12,
     cashApresPER, cashApresPERMensuel: cashApresPER / 12,
     epargnePER,
-    revenuNetEnPoche, totalPrelevements, tauxPrelevementGlobal,
+    revenuNetEnPoche, totalPrelevements, tauxPrelevementGlobal, tauxSurVerse,
   };
 }
 
@@ -355,6 +362,20 @@ function trouverTMI(revenuImposable, bareme) {
   let taux = 0;
   bareme.forEach(t => { if (revenuImposable > t.borneBasse) taux = t.taux; });
   return taux;
+}
+
+// Écart au seuil de la tranche à 41 % (positif = au-dessus, négatif = marge restante) et surcoût
+// d'IR par rapport à la tranche précédente. Seuil lu dans l'onglet Barème IR, jamais en dur.
+function calculSeuil41(revenuImposable, bareme) {
+  const i = bareme.findIndex(t => Math.abs(t.taux - 0.41) < 1e-9);
+  if (i < 1) return { ecartSeuil41: 0, surcout41: 0 };
+  const tauxAvant = bareme[i - 1].taux;
+  let surcout41 = 0;
+  bareme.slice(i).forEach(t => {
+    const haut = t.borneHaute === null ? Infinity : t.borneHaute;
+    surcout41 += Math.max(Math.min(revenuImposable, haut) - t.borneBasse, 0) * (t.taux - tauxAvant);
+  });
+  return { ecartSeuil41: revenuImposable - bareme[i].borneBasse, surcout41 };
 }
 
 /* ===================== CONFIGURATION ===================== */
@@ -520,7 +541,8 @@ function parseParamsAndBareme(){
       maladieT4: pct(r,12), maladieT5: pct(r,13), maladieT6: pct(r,14),
       ijMaladie: pct(r,15), invaliditeDeces: pct(r,16), allocFamiliales: pct(r,17),
       csgDeductible: pct(r,18), csgNonDeductible: pct(r,19),
-      abattementAssiette: pct(r,20), seuilTMI41: num(r,21),
+      abattementAssiette: pct(r,20),
+      reportANouveau: cell(r,21) === "" ? null : num(r,21),
     };
   });
 
@@ -574,6 +596,8 @@ const COMPUTED_ROWS = [
   { metric:'revenuImposable', label:'Revenu imposable' },
   { metric:'IR', label:'IR' },
   { metric:'TMI', label:'Tranche marginale d\'imposition (TMI)', isPct:true },
+  { metric:'seuil41', label:'Part au-dessus du seuil à 41 %',
+    hint:"Part du revenu imposable taxée à 41 % ou plus, et ce qu'elle coûte de plus qu'à 30 %. Sous le seuil : marge restante." },
   { section: 'Cash' },
   { metric:'virementPerso', label:'Virement société → compte perso',
     hint:"Rémunération nette − 154 bis. Le 154 ne transite jamais par le compte perso : la société le vire directement à l'assureur. Hors dividendes." },
@@ -586,6 +610,8 @@ const COMPUTED_ROWS = [
     hint:"Sorti du cash disponible mais reste ton patrimoine, immobilisé jusqu'à 64 ans. Revenu net économique ≈ revenu net en poche + cette ligne." },
   { metric:'totalPrelevements', label:'Total cotisations + IS + IR' },
   { metric:'tauxGlobal', label:'Taux de prélèvement global (/CA)', isPct:true },
+  { metric:'tauxSurVerse', label:'Taux sur ce qui te revient (rémunération + dividendes)', isPct:true,
+    hint:"Cotisations + IR + impôt sur dividendes, divisés par rémunération brute + dividendes + leurs cotisations. Hors IS : celui des bénéfices distribués a déjà été payé." },
 ];
 
 const INPUT_ROWS = [
@@ -632,7 +658,11 @@ function computeMetrics(r){
     cashAvantIR: fmtEuro(r.cashApresPER) + ' <span class="suffix">· ' + fmtEuro(r.cashApresPERMensuel) + '/mois</span>',
     epargnePER: r.epargnePER,
     revenuNetEnPoche: r.revenuNetEnPoche, totalPrelevements: r.totalPrelevements,
-    tauxGlobal: fmtPct(r.tauxPrelevementGlobal),
+    seuil41: r.ecartSeuil41 > 0
+      ? fmtEuro(r.partSeuil41) + ' <span class="suffix">· surcoût ' + fmtEuro(r.surcout41) + '</span>'
+      : '0 € <span class="suffix">· marge ' + fmtEuro(-r.ecartSeuil41) + '</span>',
+    reportANouveau: r.reportANouveau === null ? 'non renseigné' : r.reportANouveau,
+    tauxGlobal: fmtPct(r.tauxPrelevementGlobal), tauxSurVerse: fmtPct(r.tauxSurVerse),
   };
 }
 
@@ -684,6 +714,11 @@ function renderAll(){
       html += `<td><input class="cell-input" type="number" step="1" data-row="${scn.rowIndex}" data-col="${def.col}" data-key="${def.key}" value="${scn[def.key]}"></td>`;
     });
     html += '</tr>';
+    if(def.key === 'dividendes'){
+      html += `<tr><td class="row-label-col" title="Maximum de dividendes de l'année. Vient du bilan, onglet Paramètres annuels du Sheet.">Report à nouveau (début d'exercice) <span class="hint-mark">ⓘ</span></td>`;
+      SCENARIOS_CACHE.forEach(scn => { html += `<td class="computed-cell" data-row="${scn.rowIndex}" data-metric="reportANouveau">…</td>`; });
+      html += '</tr>';
+    }
   });
 
   COMPUTED_ROWS.forEach(def => {
@@ -746,6 +781,9 @@ function recomputeAndPaint(rowIndex){
   // Alerte visuelle directement sur le champ 154 bis si dépassement
   const per154Input = document.querySelector(`input.cell-input[data-row="${rowIndex}"][data-key="per154"]`);
   if(per154Input) per154Input.classList.toggle('input-alert', !!(r && r.per154Depasse));
+  // Idem si les dividendes dépassent le report à nouveau
+  const divInput = document.querySelector(`input.cell-input[data-row="${rowIndex}"][data-key="dividendes"]`);
+  if(divInput) divInput.classList.toggle('input-alert', !!(r && r.dividendesDepassent));
 }
 
 function onInputLive(e){
@@ -873,6 +911,7 @@ const DELTA_ROWS = [
   { key:'revenuImposable', label:'Revenu imposable', fmt:'euro', dir:'lowerBetter' },
   { key:'IR', label:'IR', fmt:'euro', dir:'lowerBetter' },
   { key:'TMI', label:'TMI', fmt:'pct', dir:'lowerBetter' },
+  { key:'partSeuil41', label:'Part au-dessus du seuil à 41 %', fmt:'euro', dir:'lowerBetter' },
   { key:'netDividendes', label:'Net dividendes', fmt:'euro', dir:'higherBetter' },
   { key:'virementPerso', label:'Virement société → perso (an)', fmt:'euro', dir:'neutral' },
   { key:'virementPersoMensuel', label:'Virement société → perso (mois)', fmt:'euro', dir:'neutral' },
@@ -882,6 +921,7 @@ const DELTA_ROWS = [
   { key:'revenuNetEnPoche', label:'Revenu net en poche', fmt:'euro', dir:'higherBetter' },
   { key:'totalPrelevements', label:'Total prélèvements', fmt:'euro', dir:'lowerBetter' },
   { key:'tauxPrelevementGlobal', label:'Taux prélèvement global', fmt:'pct', dir:'lowerBetter' },
+  { key:'tauxSurVerse', label:'Taux sur ce qui te revient (rémunération + dividendes)', fmt:'pct', dir:'lowerBetter' },
 ];
 
 let compareA = null, compareB = null;
