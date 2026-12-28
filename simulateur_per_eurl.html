@@ -126,7 +126,7 @@
       <tbody id="delta-panel-body"></tbody>
     </table>
     <div class="table-foot" style="border:none;border-top:1px solid var(--line);margin-top:0;border-radius:0;">
-      Lignes Cash : flux rémunération uniquement, hors dividendes nets. Mensuel = annuel / 12 (repère lissé, pas un échéancier). Revenu net en poche = après PER et après IR.
+      Lignes Cash : flux rémunération uniquement, hors dividendes nets. Mensuel = annuel / 12 (repère lissé, pas un échéancier). Revenu net en poche = après PER, IR et prélèvements sociaux du foncier.
     </div>
   </div>
 </div>
@@ -281,6 +281,9 @@ function calculerScenario(scn, params, bareme) {
   });
   const TMI = trouverTMI(revenuImposable, bareme);
   const { ecartSeuil41, surcout41 } = calculSeuil41(revenuImposable, bareme);
+  // Prélèvements sociaux du foncier, dus en plus de l'IR. Appliqués à tout le micro-foncier net :
+  // légèrement prudent, la part étrangère des SCPI en étant exonérée ou couverte par un crédit.
+  const psFoncier = Math.max(scn.microFoncier || 0, 0) * TAUX_PS_FONCIER;
 
   // ---- 6. Résultats finaux ----
   // Cascade cash (cf Notion §8 "Cash") : le 154 ne transite jamais par le compte perso (la
@@ -290,13 +293,13 @@ function calculerScenario(scn, params, bareme) {
   const virementPerso = remNette - scn.per154;
   const cashApresPER = virementPerso - scn.per163;
   const epargnePER = scn.per154 + scn.per163;
-  const revenuNetEnPoche = cashApresPER - IR + div.netDividendes;
-  const totalPrelevements = cotRem.total + IS + IR + div.totalPrelevementsDividendes;
+  const revenuNetEnPoche = cashApresPER - IR - psFoncier + div.netDividendes;
+  const totalPrelevements = cotRem.total + IS + IR + psFoncier + div.totalPrelevementsDividendes;
   const tauxPrelevementGlobal = scn.CA > 0 ? totalPrelevements / scn.CA : 0;
   // Taux sur ce qui revient à l'associée (rémunération + dividendes, retirés ou laissés en compte
   // courant), hors IS : celui des bénéfices distribués a déjà été payé les années précédentes.
   const coutTotalVerse = remBrute + dividendesBruts + div.cotisationsSurDividendes;
-  const tauxSurVerse = coutTotalVerse > 0 ? (totalPrelevements - IS) / coutTotalVerse : 0;
+  const tauxSurVerse = coutTotalVerse > 0 ? (totalPrelevements - IS - psFoncier) / coutTotalVerse : 0;
   // Report à nouveau non renseigné pour l'année -> pas d'alerte.
   const dividendesDepassent = params.reportANouveau !== null && dividendesBruts > params.reportANouveau;
 
@@ -306,7 +309,7 @@ function calculerScenario(scn, params, bareme) {
     ...cot,
     un_GB,
     plafond154_15, plafond154_10, strate15Utilisee, strate10Utilisee, per154Depasse,
-    revenuImposable, IR, TMI, partSeuil41: Math.max(ecartSeuil41, 0), ecartSeuil41, surcout41,
+    revenuImposable, IR, psFoncier, TMI, partSeuil41: Math.max(ecartSeuil41, 0), ecartSeuil41, surcout41,
     ...div, reportANouveau: params.reportANouveau, dividendesDepassent,
     virementPerso, virementPersoMensuel: virementPerso / 12,
     cashApresPER, cashApresPERMensuel: cashApresPER / 12,
@@ -318,6 +321,8 @@ function calculerScenario(scn, params, bareme) {
 /* ===================== MODULE DIVIDENDES (mode PFU) ===================== */
 // Hypothèse : capital social 1000€ (à ajuster ici si augmentation de capital un jour).
 const CAPITAL_SOCIAL = 1000;
+// Revenus fonciers : taux resté à 17,2 % (la hausse à 18,6 % de 2026 ne les concerne pas).
+const TAUX_PS_FONCIER = 0.172;
 
 // Cotisations sur dividendes prises en charge par la société (décision du 18/12/2026) : déduites
 // du bénéfice, jamais du net perso. Le dirigeant ne paie que les PS (part ≤10%) et le PFU.
@@ -595,6 +600,8 @@ const COMPUTED_ROWS = [
   { section: 'Fiscal' },
   { metric:'revenuImposable', label:'Revenu imposable' },
   { metric:'IR', label:'IR' },
+  { metric:'psFoncier', label:'Prélèvements sociaux sur le micro-foncier',
+    hint:"17,2 % du micro-foncier net, en plus de l'IR. Estimation haute : la part étrangère des SCPI n'en supporte pas." },
   { metric:'TMI', label:'Tranche marginale d\'imposition (TMI)', isPct:true },
   { metric:'seuil41', label:'Part au-dessus du seuil à 41 %',
     hint:"Part du revenu imposable taxée à 41 % ou plus, et ce qu'elle coûte de plus qu'à 30 %. Sous le seuil : marge restante." },
@@ -605,10 +612,10 @@ const COMPUTED_ROWS = [
     hint:"Virement − 163 (encaissé sur le compte perso puis viré à l'assureur). Hors dividendes nets. Mensuel = annuel / 12, repère lissé et non échéancier." },
   { section: 'Résultat', highlight:true },
   { metric:'revenuNetEnPoche', label:'Revenu net en poche', big:true,
-    hint:"Après versements PER (154 + 163) ET après IR. Ce n'est pas le revenu net économique : le PER reste ton épargne — cf. ligne « Épargne PER de l'année » juste en dessous." },
+    hint:"Après versements PER (154 + 163), IR et prélèvements sociaux du foncier. Ce n'est pas le revenu net économique : le PER reste ton épargne — cf. ligne « Épargne PER de l'année » juste en dessous." },
   { metric:'epargnePER', label:"Épargne PER de l'année (154 + 163)",
     hint:"Sorti du cash disponible mais reste ton patrimoine, immobilisé jusqu'à 64 ans. Revenu net économique ≈ revenu net en poche + cette ligne." },
-  { metric:'totalPrelevements', label:'Total cotisations + IS + IR' },
+  { metric:'totalPrelevements', label:'Total cotisations + IS + IR + prélèvements sociaux' },
   { metric:'tauxGlobal', label:'Taux de prélèvement global (/CA)', isPct:true },
   { metric:'tauxSurVerse', label:'Taux sur ce qui te revient (rémunération + dividendes)', isPct:true,
     hint:"Cotisations + IR + impôt sur dividendes, divisés par rémunération brute + dividendes + leurs cotisations. Hors IS : celui des bénéfices distribués a déjà été payé." },
@@ -652,7 +659,7 @@ function computeMetrics(r){
     strate15: fmtEuro(r.strate15Utilisee) + ' <span class="suffix">/ ' + fmtEuro(r.plafond154_15) + '</span>',
     strate10: fmtEuro(r.strate10Utilisee) + ' <span class="suffix">/ ' + fmtEuro(r.plafond154_10) + '</span>',
     depasse154: r.per154Depasse ? '⚠️ dépassement' : '—',
-    revenuImposable: r.revenuImposable, IR: r.IR,
+    revenuImposable: r.revenuImposable, IR: r.IR, psFoncier: r.psFoncier,
     TMI: fmtPct(r.TMI),
     virementPerso: fmtEuro(r.virementPerso) + ' <span class="suffix">· ' + fmtEuro(r.virementPersoMensuel) + '/mois</span>',
     cashAvantIR: fmtEuro(r.cashApresPER) + ' <span class="suffix">· ' + fmtEuro(r.cashApresPERMensuel) + '/mois</span>',
@@ -741,7 +748,7 @@ function renderAll(){
     <b>Cash</b> — la section Cash suit le <b>flux rémunération uniquement</b> : rém. nette − 154 bis = virement société → compte perso, − 163 = cash dispo avant IR.
     Les <b>dividendes nets n'y figurent pas</b> (ils n'apparaissent que dans le revenu net en poche, déjà nets de PFU).
     Le mensuel est l'annuel divisé par 12 — un repère lissé pour le rapprochement avec la trésorerie, <b>pas un échéancier</b> (le 163 se verse souvent en une fois).
-    <br><b>Revenu net en poche</b> — c'est le cash libre <b>après versements PER (154 + 163) et après IR</b>. Ce n'est pas le revenu net économique : le PER reste ton épargne, immobilisée jusqu'à 64 ans. Revenu net économique ≈ cette ligne + « Épargne PER de l'année ».
+    <br><b>Revenu net en poche</b> — c'est le cash libre <b>après versements PER (154 + 163), IR et prélèvements sociaux du foncier</b>. Ce n'est pas le revenu net économique : le PER reste ton épargne, immobilisée jusqu'à 64 ans. Revenu net économique ≈ cette ligne + « Épargne PER de l'année ».
   </div>`;
   wrap.innerHTML = html;
 
@@ -910,6 +917,7 @@ const DELTA_ROWS = [
   { key:'un_GB', label:'1GB', fmt:'euro', dir:'neutral' },
   { key:'revenuImposable', label:'Revenu imposable', fmt:'euro', dir:'lowerBetter' },
   { key:'IR', label:'IR', fmt:'euro', dir:'lowerBetter' },
+  { key:'psFoncier', label:'Prélèvements sociaux sur le micro-foncier', fmt:'euro', dir:'lowerBetter' },
   { key:'TMI', label:'TMI', fmt:'pct', dir:'lowerBetter' },
   { key:'partSeuil41', label:'Part au-dessus du seuil à 41 %', fmt:'euro', dir:'lowerBetter' },
   { key:'netDividendes', label:'Net dividendes', fmt:'euro', dir:'higherBetter' },
