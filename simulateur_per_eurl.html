@@ -233,33 +233,33 @@ function calculerScenario(scn, params, bareme) {
   // Cotisations liées à la seule rémunération : c'est ce qui détermine la nette réellement
   // encaissée sur ce flux. La société règle la facture de cotisations globale (rému + dividendes,
   // vérifié contre le simulateur URSSAF officiel) — la part générée par les dividendes ne vient
-  // donc jamais grignoter la rémunération nette, elle est financée à part par la société et
-  // imputée sur le rendement net des dividendes eux-mêmes (cf calculDividendes ci-dessous).
+  // donc jamais grignoter la rémunération nette ni les dividendes : elle est payée par la
+  // société et déduite de son bénéfice (cf calculDividendes ci-dessous).
   const cotRem = cotisationsSocialesTNS(remBrute, 0, params);
   const remNette = remBrute - cotRem.total;
   // Facture de cotisations globale réelle (rému + fraction dividendes >10%), affichée à titre
   // informatif — c'est le vrai total que la société règle à l'URSSAF.
-  const cot = cotisationsSocialesTNS(remBrute, fractionCotisationsDividendes, params);
-
-  // ---- 1bis. Dividendes (mode PFU, sans prise en charge société — cf conversation) ----
+  // ---- 1bis. Dividendes (mode PFU, cotisations prises en charge par la société) ----
   const div = calculDividendes(dividendesBruts, remBrute, params);
+  const cot = cotisationsSocialesTNS(remBrute + div.cotisationsSurDividendes, fractionCotisationsDividendes, params);
 
   // ---- 2. Société ----
   // produitsFinanciers = produit financier (ex : écart de valeur liquidative ETF société,
   // art. 209-0 A CGI, taxé à l'IS chaque année que réalisé ou non). Ce n'est pas du CA
   // (pas de facturation, pas de cotisations TNS dessus) mais ça entre bien dans le résultat
   // imposable IS — d'où l'ajout ici et non dans scn.CA.
-  const resultatAvantIS = scn.CA - scn.charges - remBrute + (scn.produitsFinanciers || 0);
+  const resultatAvantIS = scn.CA - scn.charges - remBrute - div.cotisationsSurDividendes + (scn.produitsFinanciers || 0);
   const isReduit = Math.min(Math.max(resultatAvantIS, 0), params.seuilISReduit) * params.tauxISReduit;
   const isNormal = Math.max(resultatAvantIS - params.seuilISReduit, 0) * params.tauxISNormal;
   const IS = isReduit + isNormal;
   const beneficeNet = resultatAvantIS - IS;
 
   // ---- 3. 1GB ----
-  // Le 1GB (base des plafonds PER et du revenu imposable) ne doit intégrer que la CSG non
-  // déductible liée à la rémunération — les dividendes n'entrent jamais dans le revenu
-  // professionnel (vérifié contre le code source modele-ti le 27/08).
-  const un_GB = remNette + cotRem.CSGCRDSNonDeductible;
+  // Rémunération nette + CSG/CRDS non déductible. Les dividendes eux-mêmes n'y entrent pas (PFU).
+  // Les cotisations sur dividendes payées par la société sont un avantage imposable, aussitôt
+  // déduit sauf sa part CSG/CRDS non déductible : seule cette part s'ajoute (par analogie avec
+  // la rémunération, gerantdesarl.com 08/04/2026 ; non confirmé par le BOFiP).
+  const un_GB = remNette + cot.CSGCRDSNonDeductible;
 
   // ---- 4. Plafonds 154 bis ----
   // Base = rémunération NETTE (confirmé Notion §8 : "15% × (120 000 − PASS)", 120 000 = le net cible),
@@ -312,9 +312,8 @@ function calculerScenario(scn, params, bareme) {
 // Hypothèse : capital social 1000€ (à ajuster ici si augmentation de capital un jour).
 const CAPITAL_SOCIAL = 1000;
 
-// Ne modélise PAS la "prise en charge des cotisations par la société" (mécanisme réel mais
-// non sourcé dans les règles officielles modele-ti — cf conversation). Dividendes versés et
-// taxés normalement : le dirigeant paie lui-même PS + cotisations + PFU sur ses dividendes reçus.
+// Cotisations sur dividendes prises en charge par la société (décision du 18/12/2026) : déduites
+// du bénéfice, jamais du net perso. Le dirigeant ne paie que les PS (part ≤10%) et le PFU.
 function calculDividendes(dividendesBruts, remBrute, params) {
   const seuil10 = 0.10 * CAPITAL_SOCIAL;
   const fractionPS = Math.min(dividendesBruts, seuil10);
@@ -328,14 +327,22 @@ function calculDividendes(dividendesBruts, remBrute, params) {
 
   // Cotisations sociales marginales générées par la fraction >10% (elle s'ajoute à l'assiette
   // globale avec la rémunération -> on calcule par différence pour isoler sa part).
-  const cotAvec = cotisationsSocialesTNS(remBrute, fractionCotisations, params).total;
+  // Payées par la société, ces cotisations sont elles-mêmes un supplément de rémunération brute
+  // soumis à cotisations -> point fixe (converge vite : chaque tour ajoute moins de la moitié
+  // du précédent). Vérifié sur le simulateur EURL de l'URSSAF le 19/12/2026.
   const cotSans = cotisationsSocialesTNS(remBrute, 0, params).total;
-  const cotisationsSurDividendes = cotAvec - cotSans;
+  let cotisationsSurDividendes = 0;
+  if (fractionCotisations > 0) {
+    for (let i = 0; i < 60; i++) {
+      cotisationsSurDividendes =
+        cotisationsSocialesTNS(remBrute + cotisationsSurDividendes, fractionCotisations, params).total - cotSans;
+    }
+  }
 
   // PFU — part IR (12,8%), assise sur le montant BRUT total (règle confirmée modele-ti)
   const PFU_IR = dividendesBruts * 0.128;
 
-  const netDividendes = dividendesBruts - totalPS - cotisationsSurDividendes - PFU_IR;
+  const netDividendes = dividendesBruts - totalPS - PFU_IR;
   const totalPrelevementsDividendes = totalPS + cotisationsSurDividendes + PFU_IR;
 
   return { fractionPS, fractionCotisations, totalPS, cotisationsSurDividendes, PFU_IR, netDividendes, totalPrelevementsDividendes };
@@ -556,6 +563,8 @@ const COMPUTED_ROWS = [
   { metric:'beneficeNet', label:'Trésorerie restante (bénéfice net)' },
   { section: 'Cotisations & 1GB' },
   { metric:'cotisTotal', label:'Cotisations sociales' },
+  { metric:'cotisDividendes', label:'dont sur dividendes (payées par la société)',
+    hint:"Déduites du bénéfice de la société, pas du net perso. L'URSSAF les encaisse l'année suivante." },
   { metric:'un_GB', label:'1GB' },
   { section: 'Plafonds PER' },
   { metric:'strate15', label:'154 bis — strate 15% utilisée' },
@@ -613,7 +622,7 @@ function computeMetrics(r){
   if(!r) return null;
   return {
     remBrute: r.remBrute, resultatAvantIS: r.resultatAvantIS, IS: r.IS, beneficeNet: r.beneficeNet,
-    cotisTotal: r.total, un_GB: r.un_GB,
+    cotisTotal: r.total, cotisDividendes: r.cotisationsSurDividendes, un_GB: r.un_GB,
     strate15: fmtEuro(r.strate15Utilisee) + ' <span class="suffix">/ ' + fmtEuro(r.plafond154_15) + '</span>',
     strate10: fmtEuro(r.strate10Utilisee) + ' <span class="suffix">/ ' + fmtEuro(r.plafond154_10) + '</span>',
     depasse154: r.per154Depasse ? '⚠️ dépassement' : '—',
@@ -859,6 +868,7 @@ const DELTA_ROWS = [
   { key:'IS', label:'IS', fmt:'euro', dir:'lowerBetter' },
   { key:'beneficeNet', label:'Trésorerie restante (bénéfice net)', fmt:'euro', dir:'higherBetter' },
   { key:'total', label:'Cotisations sociales', fmt:'euro', dir:'lowerBetter' },
+  { key:'cotisationsSurDividendes', label:'dont sur dividendes (payées par la société)', fmt:'euro', dir:'lowerBetter' },
   { key:'un_GB', label:'1GB', fmt:'euro', dir:'neutral' },
   { key:'revenuImposable', label:'Revenu imposable', fmt:'euro', dir:'lowerBetter' },
   { key:'IR', label:'IR', fmt:'euro', dir:'lowerBetter' },
